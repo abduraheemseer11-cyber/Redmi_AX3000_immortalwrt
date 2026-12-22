@@ -1,0 +1,9 @@
+# Xiaomi AX3000 CR8808 - board revision M81 (older and more common revision)
+#
+# Device selection for the pinned hzyitc tree: target ipq50xx, subtarget arm, profile
+# redmi_ax3000. Both revisions use the same upstream profile; the hardware-specific
+# Wi-Fi board id (0x24 for M81) is chosen at run time by the tree's
+# /etc/hotplug.d/firmware/10-ath11k-board_id script (verified by scripts/validate.sh).
+CONFIG_TARGET_ipq50xx=y
+CONFIG_TARGET_ipq50xx_arm=y
+CONFIG_TARGET_ipq50xx_arm_DEVICE_redmi_ax3000=y

@@ -1,0 +1,208 @@
+name: Build Firmware
+
+# Builds the Xiaomi AX3000 CR8808 firmware (OpenWrt device profile redmi_ax3000) for the board
+# revisions M81 and M79. Nothing here ever flashes a device.
+#
+# * manual run  : choose the revision(s), the image labels and, optionally, an upstream
+#                 branch or commit override (an override is an UNPINNED build)
+# * push to main: builds both revisions from the pinned upstream commit
+# * workflow_call: used by release.yml
+
+on:
+  workflow_dispatch:
+    inputs:
+      board_revision:
+        description: "Board revision to build"
+        type: choice
+        options:
+          - BOTH
+          - M81
+          - M79
+        default: BOTH
+      build_type:
+        description: "Image labels to package (the device produces one UBI image that serves as both)"
+        type: choice
+        options:
+          - both
+          - factory
+          - sysupgrade
+        default: both
+      source_branch:
+        description: "Optional upstream branch override (empty = pinned commit). UNPINNED build."
+        type: string
+        required: false
+        default: ""
+      source_commit:
+        description: "Optional full 40-character upstream commit override (empty = pinned commit). UNPINNED build."
+        type: string
+        required: false
+        default: ""
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "LICENSE"
+      - ".gitignore"
+      - ".github/workflows/validate-config.yml"
+  workflow_call:
+    inputs:
+      board_revision:
+        type: string
+        required: false
+        default: "BOTH"
+      build_type:
+        type: string
+        required: false
+        default: "both"
+      source_branch:
+        type: string
+        required: false
+        default: ""
+      source_commit:
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-firmware-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+jobs:
+  prepare:
+    name: Plan build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      build_type: ${{ steps.plan.outputs.build_type }}
+      source_branch: ${{ steps.plan.outputs.source_branch }}
+      source_commit: ${{ steps.plan.outputs.source_commit }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Static validation
+        run: |
+          python3 -m pip install --quiet pyyaml || python3 -m pip install --quiet --break-system-packages pyyaml
+          ./scripts/validate.sh --static
+
+      - name: Plan build matrix
+        id: plan
+        env:
+          IN_REVISION: ${{ inputs.board_revision }}
+          IN_BUILD_TYPE: ${{ inputs.build_type }}
+          IN_BRANCH: ${{ inputs.source_branch }}
+          IN_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          revision="${IN_REVISION:-BOTH}"
+          build_type="${IN_BUILD_TYPE:-both}"
+          branch="${IN_BRANCH:-}"
+          commit="${IN_COMMIT:-}"
+          case "$revision" in
+            BOTH) matrix='{"revision":["M81","M79"]}' ;;
+            M81) matrix='{"revision":["M81"]}' ;;
+            M79) matrix='{"revision":["M79"]}' ;;
+            *) echo "::error::board_revision must be M81, M79 or BOTH (got '${revision}')"; exit 1 ;;
+          esac
+          case "$build_type" in
+            factory | sysupgrade | both) ;;
+            *) echo "::error::build_type must be factory, sysupgrade or both (got '${build_type}')"; exit 1 ;;
+          esac
+          if [ -n "$branch" ] && ! printf '%s' "$branch" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
+            echo "::error::source_branch contains characters that are not allowed"; exit 1
+          fi
+          if [ -n "$commit" ] && ! printf '%s' "$commit" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::source_commit must be a full 40-character lowercase SHA-1"; exit 1
+          fi
+          if [ -n "$branch$commit" ]; then
+            echo "::warning::UNPINNED build: the upstream source is overridden (branch='${branch}' commit='${commit}')"
+          fi
+          {
+            echo "matrix=${matrix}"
+            echo "build_type=${build_type}"
+            echo "source_branch=${branch}"
+            echo "source_commit=${commit}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.revision }}
+    needs: prepare
+    runs-on: ${{ vars.BUILD_RUNNER || 'ubuntu-22.04' }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      BOARD_REVISION: ${{ matrix.revision }}
+      BUILD_TYPE: ${{ needs.prepare.outputs.build_type }}
+      SOURCE_BRANCH_OVERRIDE: ${{ needs.prepare.outputs.source_branch }}
+      SOURCE_COMMIT_OVERRIDE: ${{ needs.prepare.outputs.source_commit }}
+      DL_CACHE_DIR: ${{ github.workspace }}/build/dl-cache
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+          sudo docker image prune --all --force > /dev/null 2>&1 || true
+          sudo apt-get -y autoremove --purge > /dev/null 2>&1 || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git \
+            libncurses5-dev libssl-dev python3 python3-setuptools rsync swig unzip zlib1g-dev \
+            file wget curl xz-utils patch
+          sudo apt-get install -y --no-install-recommends python3-distutils \
+            || echo "python3-distutils is not available on this image (setuptools covers it)"
+
+      - name: Restore download cache
+        uses: actions/cache@v4
+        with:
+          path: build/dl-cache
+          key: dl-${{ hashFiles('configs/common/source.env', 'configs/common/packages.txt') }}-${{ matrix.revision }}-${{ github.run_id }}
+          restore-keys: |
+            dl-${{ hashFiles('configs/common/source.env', 'configs/common/packages.txt') }}-${{ matrix.revision }}-
+            dl-${{ hashFiles('configs/common/source.env', 'configs/common/packages.txt') }}-
+
+      - name: Fetch the pinned OpenWrt source
+        run: ./scripts/build.sh --revision "$BOARD_REVISION" --stage source
+
+      - name: Configure (verify upstream, feeds, Argon theme, defaults overlay, defconfig)
+        run: ./scripts/build.sh --revision "$BOARD_REVISION" --stage configure --build-type "$BUILD_TYPE"
+
+      - name: Download package sources
+        run: ./scripts/build.sh --revision "$BOARD_REVISION" --stage download
+
+      - name: Compile firmware
+        run: ./scripts/build.sh --revision "$BOARD_REVISION" --stage compile
+
+      - name: Package images, checksums and manifest
+        run: ./scripts/build.sh --revision "$BOARD_REVISION" --stage package --build-type "$BUILD_TYPE"
+
+      - name: Upload firmware (${{ matrix.revision }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenWrt-Xiaomi-AX3000-CR8808-${{ matrix.revision }}
+          path: release/${{ matrix.revision }}/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build logs (${{ matrix.revision }})
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ matrix.revision }}
+          path: logs/${{ matrix.revision }}/*
+          if-no-files-found: ignore
+          retention-days: 14

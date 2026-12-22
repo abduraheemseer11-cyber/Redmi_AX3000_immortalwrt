@@ -1,0 +1,300 @@
+#!/bin/sh
+# /etc/uci-defaults/99-custom-defaults
+#
+# First-boot defaults for the Xiaomi AX3000 CR8808 firmware (OpenWrt device profile
+# "redmi_ax3000", board revisions M81 and M79).
+#
+# OpenWrt runs every file in /etc/uci-defaults once per fresh overlay and deletes it after a
+# successful run (exit 0). The file is part of the read-only image, so it runs again after
+# every factory reset - that is how these defaults come back. After a "sysupgrade" that keeps
+# settings, the marker file written at the end is restored from the backup and this script
+# leaves the restored configuration untouched.
+#
+#   A. LuCI        Argon becomes the default theme
+#   B. LAN         static 192.168.1.20/24
+#   C. DHCP/DNS    IPv4 DHCP server, DHCPv6, RA, NDP and the DNS listener are switched off
+#   D. HTTP        uhttpd listens on TCP 80 only, no HTTPS listener
+#   E. Firewall    WAN closed; LAN may reach the router on TCP 80 only
+#   F. Services    odhcpd, dnsmasq, dropbear and telnet are disabled and stopped
+#   G. Wi-Fi       both radios enabled, open, visible, country PA, maximum legal power
+#   H. Bookkeeping board revision log line and the "applied" marker
+#
+# The script edits /etc/config files and init-script enable flags only. The single flash access
+# is the read-only string probe in section H; nothing here writes, erases or formats any flash
+# partition. Written for BusyBox ash (no bashisms).
+
+# shellcheck disable=SC3043  # "local" is supported by BusyBox ash
+LOG_TAG="custom-defaults"
+APPLIED_MARKER="/etc/custom-defaults.applied"
+BUILD_INFO="/etc/xiaomi-cr8808-build-info"
+
+# ---- Defaults (single place to change a value) ----------------------------------------
+LAN_IPADDR='192.168.1.20'
+LAN_NETMASK='255.255.255.0'
+
+WIFI_COUNTRY='PA'
+WIFI_2G_SSID='AbduRaheem_2G'
+WIFI_2G_CHANNEL='6'
+WIFI_2G_HTMODE='HE20'
+WIFI_5G_SSID='AbduRaheem_5G'
+WIFI_5G_CHANNEL='36'
+WIFI_5G_HTMODE='HE40'
+# ath11k registers its radios asynchronously: wait this long (seconds) for them at first boot
+WIFI_WAIT_SECONDS=30
+# if a radio still shows up late, a background job keeps trying for this long (seconds)
+WIFI_RETRY_SECONDS=300
+
+log() {
+    { echo "<6>${LOG_TAG}: $*" >> /dev/kmsg; } 2>/dev/null || logger -t "$LOG_TAG" "$*" 2>/dev/null
+    return 0
+}
+
+# Settings were already applied (for example restored by "sysupgrade" with "Keep settings"):
+# do not overwrite what the user configured since then.
+if [ -f "$APPLIED_MARKER" ]; then
+    log "defaults already applied - leaving the current configuration untouched"
+    exit 0
+fi
+
+# ---- A. LuCI: Argon as the default theme ----------------------------------------------
+if [ -d /www/luci-static/argon ]; then
+    uci -q get luci.themes >/dev/null || uci set luci.themes='internal'
+    uci set luci.themes.Argon='/luci-static/argon'
+    uci set luci.main.mediaurlbase='/luci-static/argon'
+    uci commit luci
+else
+    log "WARNING: /www/luci-static/argon is missing - keeping the current LuCI theme"
+fi
+
+# ---- B. LAN: static address ------------------------------------------------------------
+uci set network.lan.proto='static'
+uci set network.lan.ipaddr="$LAN_IPADDR"
+uci set network.lan.netmask="$LAN_NETMASK"
+uci commit network
+
+# ---- C. DHCP (v4 and v6), router advertisements, NDP and DNS: all off ------------------
+uci -q get dhcp.lan >/dev/null || {
+    uci set dhcp.lan='dhcp'
+    uci set dhcp.lan.interface='lan'
+}
+uci set dhcp.lan.ignore='1'
+uci set dhcp.lan.dhcpv4='disabled'
+uci set dhcp.lan.dhcpv6='disabled'
+uci set dhcp.lan.ra='disabled'
+uci set dhcp.lan.ndp='disabled'
+uci -q delete dhcp.lan.ra_slaac
+uci -q delete dhcp.lan.ra_flags
+uci -q get dhcp.wan >/dev/null && uci set dhcp.wan.ignore='1'
+# port 0 = dnsmasq does not open its DNS listener (TCP/UDP 53); no DHCP range is configured,
+# so UDP 67 stays closed as well. The service itself is disabled in section F as a second layer.
+uci -q get dhcp.@dnsmasq[0] >/dev/null || uci add dhcp dnsmasq >/dev/null
+uci set dhcp.@dnsmasq[0].port='0'
+uci commit dhcp
+
+# ---- D. Web server: HTTP on TCP 80 only ------------------------------------------------
+uci -q get uhttpd.main >/dev/null || uci set uhttpd.main='uhttpd'
+uci -q delete uhttpd.main.listen_http
+uci add_list uhttpd.main.listen_http='0.0.0.0:80'
+uci add_list uhttpd.main.listen_http='[::]:80'
+uci -q delete uhttpd.main.listen_https
+uci set uhttpd.main.redirect_https='0'
+uci -q delete uhttpd.main.cert
+uci -q delete uhttpd.main.key
+uci commit uhttpd
+
+# ---- E. Firewall: WAN closed, LAN -> router on TCP 80 only -----------------------------
+# LAN -> WAN forwarding and masquerading stay functional; every default WAN "allow" rule
+# (DHCP renew, ping, IGMP, DHCPv6, ICMPv6, IPsec) is dropped on purpose.
+cat > /etc/config/firewall <<'FWEOF'
+# Written by /etc/uci-defaults/99-custom-defaults
+# Policy: nothing reaches the router from WAN; from LAN only TCP port 80 (HTTP) is accepted.
+
+config defaults
+    option input 'DROP'
+    option output 'ACCEPT'
+    option forward 'DROP'
+    option synflood_protect '1'
+    option drop_invalid '1'
+
+config zone
+    option name 'lan'
+    list network 'lan'
+    option input 'REJECT'
+    option output 'ACCEPT'
+    option forward 'ACCEPT'
+
+config zone
+    option name 'wan'
+    list network 'wan'
+    list network 'wan6'
+    option input 'DROP'
+    option output 'ACCEPT'
+    option forward 'DROP'
+    option masq '1'
+    option mtu_fix '1'
+
+config forwarding
+    option src 'lan'
+    option dest 'wan'
+
+config rule
+    option name 'Allow-LAN-HTTP-80-only'
+    option src 'lan'
+    option proto 'tcp'
+    option dest_port '80'
+    option target 'ACCEPT'
+FWEOF
+
+# ---- F. Services that would open other ports: disabled and stopped ---------------------
+# dropbear stays installed on purpose: OpenWrt failsafe mode (see docs/RECOVERY.md) starts it
+# from a preinit hook, so it remains the network recovery path while port 22 is closed in
+# normal operation. odhcpd and dnsmasq are kept installed so DHCP can be turned on again
+# from LuCI if the unit is ever used as a DHCP server.
+disable_service() {
+    if [ -x "/etc/init.d/$1" ]; then
+        "/etc/init.d/$1" disable >/dev/null 2>&1
+        "/etc/init.d/$1" stop >/dev/null 2>&1
+        log "service $1 disabled and stopped"
+    fi
+    return 0
+}
+disable_service odhcpd
+disable_service dnsmasq
+disable_service dropbear
+disable_service telnet
+uci -q get system.ntp >/dev/null && uci set system.ntp.enable_server='0'
+uci commit system
+
+# ---- G. Wi-Fi: both radios on, open and visible ----------------------------------------
+# "Maximum power" = no txpower option: the driver then uses the highest level that the
+# regulatory domain (PA) and the board data allow. A literal txpower='max' is not a valid
+# value for netifd (it expects dBm), so the option is removed instead.
+wifi_radios() {
+    uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'
+}
+
+wifi_ifaces() {
+    uci -q show wireless | sed -n 's/^wireless\.\([^.=]*\)=wifi-iface$/\1/p'
+}
+
+# prints 2g or 5g for a radio section (band option, else hwmode, else channel number)
+wifi_band_of() {
+    local band hw ch
+    band="$(uci -q get wireless."$1".band)"
+    case "$band" in
+        2g|5g) echo "$band"; return 0 ;;
+    esac
+    hw="$(uci -q get wireless."$1".hwmode)"
+    case "$hw" in
+        11b|11g|11ng) echo 2g; return 0 ;;
+        11a|11na|11ac) echo 5g; return 0 ;;
+    esac
+    ch="$(uci -q get wireless."$1".channel)"
+    case "$ch" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ "$ch" -le 14 ]; then echo 2g; else echo 5g; fi
+}
+
+wifi_set_iface() {
+    # $1 = wifi-iface section, $2 = SSID
+    uci set wireless."$1".mode='ap'
+    uci set wireless."$1".network='lan'
+    uci set wireless."$1".ssid="$2"
+    uci set wireless."$1".encryption='none'
+    uci set wireless."$1".hidden='0'
+    uci set wireless."$1".disabled='0'
+    uci -q delete wireless."$1".key
+}
+
+wifi_configure_radio() {
+    # $1 = radio section; sets WIFI_DONE_2G / WIFI_DONE_5G
+    local radio="$1" band ssid channel htmode iface found=0
+    band="$(wifi_band_of "$radio")" || return 1
+    case "$band" in
+        2g) ssid="$WIFI_2G_SSID"; channel="$WIFI_2G_CHANNEL"; htmode="$WIFI_2G_HTMODE" ;;
+        5g) ssid="$WIFI_5G_SSID"; channel="$WIFI_5G_CHANNEL"; htmode="$WIFI_5G_HTMODE" ;;
+        *)  return 1 ;;
+    esac
+    uci set wireless."$radio".disabled='0'
+    uci set wireless."$radio".country="$WIFI_COUNTRY"
+    uci set wireless."$radio".channel="$channel"
+    uci set wireless."$radio".htmode="$htmode"
+    uci -q delete wireless."$radio".txpower
+    wifi_ifaces > /tmp/.custom-defaults.ifaces
+    while read -r iface; do
+        [ -n "$iface" ] || continue
+        [ "$(uci -q get wireless."$iface".device)" = "$radio" ] || continue
+        wifi_set_iface "$iface" "$ssid"
+        found=1
+    done < /tmp/.custom-defaults.ifaces
+    rm -f /tmp/.custom-defaults.ifaces
+    if [ "$found" = 0 ]; then
+        uci set wireless.default_"$radio"='wifi-iface'
+        uci set wireless.default_"$radio".device="$radio"
+        wifi_set_iface "default_$radio" "$ssid"
+    fi
+    if [ "$band" = 2g ]; then WIFI_DONE_2G=1; else WIFI_DONE_5G=1; fi
+}
+
+# configures every radio that exists right now; succeeds when both bands were handled
+wifi_apply_all() {
+    local radio
+    WIFI_DONE_2G=0
+    WIFI_DONE_5G=0
+    for radio in $(wifi_radios); do
+        wifi_configure_radio "$radio"
+    done
+    uci commit wireless
+    [ "$WIFI_DONE_2G" = 1 ] && [ "$WIFI_DONE_5G" = 1 ]
+}
+
+# $1 = seconds to wait. "wifi config" is idempotent: it adds a radio section for every phy
+# that registered since the previous call.
+wifi_setup() {
+    local waited=0
+    while :; do
+        wifi config >/dev/null 2>&1
+        wifi_apply_all && return 0
+        [ "$waited" -ge "$1" ] && return 1
+        sleep 2
+        waited=$((waited + 2))
+    done
+}
+
+wifi_log_summary() {
+    log "Wi-Fi: 2.4 GHz '$WIFI_2G_SSID' ch $WIFI_2G_CHANNEL $WIFI_2G_HTMODE, 5 GHz '$WIFI_5G_SSID' ch $WIFI_5G_CHANNEL $WIFI_5G_HTMODE, country $WIFI_COUNTRY, open, visible"
+}
+
+if wifi_setup "$WIFI_WAIT_SECONDS"; then
+    wifi_log_summary
+else
+    log "WARNING: not both radios were present after ${WIFI_WAIT_SECONDS}s - retrying in the background"
+    ( wifi_setup "$WIFI_RETRY_SECONDS" && wifi_log_summary && wifi reload ) </dev/null >/dev/null 2>&1 &
+fi
+
+# ---- H. Bookkeeping ----------------------------------------------------------------------
+# Board revision sanity log (informational only, never blocks the boot). The upstream tree
+# picks the Wi-Fi board data at run time from the vendor factory string wl_pa_type:
+# "epa" -> M81 (board id 0x24), anything else -> M79 (board id 0x10).
+if [ -r "$BUILD_INFO" ]; then
+    built_rev="$(sed -n 's/^BOARD_REVISION=//p' "$BUILD_INFO" | head -n 1)"
+    pa_type="$(strings /dev/mtdblock15 2>/dev/null | grep 'wl_pa_type=' | head -n 1 | cut -d= -f2)"
+    case "$pa_type" in
+        epa) hw_rev='M81' ;;
+        *)   hw_rev='M79' ;;
+    esac
+    if [ -z "$pa_type" ]; then
+        log "revision check: wl_pa_type not readable - upstream falls back to the M79 board data (0x10)"
+    elif [ "$built_rev" = "$hw_rev" ]; then
+        log "revision check: image built for $built_rev, hardware reports wl_pa_type=$pa_type ($hw_rev) - consistent"
+    else
+        log "WARNING: image labelled $built_rev but hardware reports wl_pa_type=$pa_type ($hw_rev); Wi-Fi board data follows the hardware, only the label differs"
+    fi
+fi
+
+date -u '+%Y-%m-%dT%H:%M:%SZ' > "$APPLIED_MARKER"
+grep -qxF "$APPLIED_MARKER" /etc/sysupgrade.conf 2>/dev/null || echo "$APPLIED_MARKER" >> /etc/sysupgrade.conf
+log "first-boot defaults applied"
+
+exit 0

@@ -1,0 +1,51 @@
+# Package selection shared by every board revision.
+#
+#   name    -> CONFIG_PACKAGE_name=y
+#   -name   -> # CONFIG_PACKAGE_name is not set  (explicitly excluded)
+#
+# scripts/configure.sh expands this file; scripts/validate.sh --post-config then
+# checks the result of `make defconfig` (every package below must really end up
+# selected, every excluded one must be absent).
+
+# ---- Web UI: HTTP only ------------------------------------------------------
+luci
+luci-theme-argon
+luci-app-argon-config
+
+# ---- Wi-Fi: ath11k stack (verified in target/linux/ipq50xx/{Makefile,image/Makefile}) ----
+kmod-ath11k
+kmod-ath11k-ahb
+kmod-ath11k-pci
+# IPQ5018 2.4 GHz radio firmware and the 5 GHz radio firmware. The tree names the 5 GHz
+# firmware set "qcn6122" (its DTS comments call the chip QCN6102); the two names are
+# NOT interchangeable, so never swap this package for another firmware set.
+ath11k-firmware-ipq5018
+ath11k-firmware-qcn6122
+# board-2.bin for this device; holds the board data for both M81 (0x24) and M79 (0x10)
+ipq-wifi-redmi_ax3000
+wpad-basic-wolfssl
+wireless-regdb
+
+# ---- Ethernet switch (swconfig + NSS data-plane driver used by the tree) -----
+kmod-qca-nss-dp
+swconfig
+
+# ---- Flash / U-Boot environment access (used by the dual-boot upgrade scripts) ----
+uboot-envtools
+kmod-gpio-button-hotplug
+
+# ---- Memory: 256 MB RAM ------------------------------------------------------
+zram-swap
+
+# ---- Excluded: anything that would let the router serve HTTPS (TCP 443) -------
+-luci-ssl
+-luci-ssl-openssl
+-luci-ssl-nginx
+-uhttpd-mod-tls
+-px5g-mbedtls
+-px5g-wolfssl
+-px5g-standalone
+
+# ---- Optional, disabled by default ---------------------------------------------
+# Arabic translation of the LuCI core (the pinned LuCI feed ships po/ar):
+# luci-i18n-base-ar

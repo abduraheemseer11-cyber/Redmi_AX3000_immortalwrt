@@ -1,0 +1,47 @@
+name: Validate Configuration
+
+# Fast checks (a few minutes, no firmware compilation): shell syntax, YAML, configuration,
+# first-boot defaults, flash-safety scan, and the facts about the pinned upstream tree.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static:
+    name: Static checks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+          python3 -m pip install --quiet pyyaml || python3 -m pip install --quiet --break-system-packages pyyaml
+
+      - name: Validate the repository
+        run: ./scripts/validate.sh --static
+
+  upstream:
+    name: Pinned upstream sources
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Pinned commits are still fetchable
+        run: ./scripts/validate.sh --remote
+
+      - name: Fetch the pinned source tree
+        run: ./scripts/download-source.sh --dir "$RUNNER_TEMP/openwrt"
+
+      - name: Verify device profile, image recipe and board-revision handling (M81 and M79)
+        run: ./scripts/validate.sh --source "$RUNNER_TEMP/openwrt"

@@ -1,0 +1,95 @@
+name: Release
+
+# Builds both board revisions from the pinned upstream commit and publishes a GitHub release with
+# the images, checksums and manifests. Triggered by pushing a tag such as v1.0.0, or manually.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create, for example v1.0.0"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build both revisions
+    uses: ./.github/workflows/build-firmware.yml
+    with:
+      board_revision: BOTH
+      build_type: both
+
+  publish:
+    name: Publish GitHub release
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: OpenWrt-Xiaomi-AX3000-CR8808-*
+          path: dist
+          merge-multiple: true
+
+      - name: Compose release notes and combined checksums
+        run: |
+          set -euo pipefail
+          printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.]+)?$' \
+            || { echo "::error::release tag must look like v1.0.0 (got '${RELEASE_TAG}')"; exit 1; }
+          cd dist
+          ls -l
+          [ "$(find . -maxdepth 1 -name '*.ubi' | wc -l)" -ge 2 ] || { echo "::error::expected images for both revisions"; exit 1; }
+          find . -maxdepth 1 -type f -printf '%P\n' | sort | xargs sha256sum > ../SHA256SUMS.tmp
+          mv ../SHA256SUMS.tmp SHA256SUMS
+          python3 - "$RELEASE_TAG" > ../release-notes.md <<'PY'
+          import glob
+          import json
+          import sys
+
+          tag = sys.argv[1]
+          print("## Xiaomi AX3000 CR8808 OpenWrt firmware %s" % tag)
+          print()
+          print("Custom OpenWrt build for the Xiaomi AX3000 CR8808 (device profile `redmi_ax3000`, board revisions M81 and M79).")
+          print()
+          print("**Read before flashing:** these images were produced by CI and were not tested on hardware by the build system. "
+                "Back up every flash partition first (see `docs/INSTALLATION.md`). Defaults: LAN 192.168.1.20, DHCP/DHCPv6/RA off, "
+                "open Wi-Fi `AbduRaheem_2G` / `AbduRaheem_5G`, and **only TCP port 80** reachable on the router.")
+          print()
+          for path in sorted(glob.glob("*-manifest.json")):
+              with open(path, encoding="utf-8") as handle:
+                  data = json.load(handle)
+              print("### %s" % data["board_label"])
+              print("- source: %s @ `%s` (%s)" % (data["source"]["repository"], data["source"]["commit"],
+                                                  "pinned" if data["source"]["pinned"] else "UNPINNED"))
+              for item in data["artifacts"]:
+                  print("- `%s` - %s - sha256 `%s`" % (item["file"], item["role"], item["sha256"]))
+              print()
+          print("The device produces a single UBI image: the `-factory.ubi` and `-sysupgrade.ubi` files of a revision are identical copies.")
+          PY
+
+      - name: Create or update the release
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* \
+              --title "Xiaomi AX3000 CR8808 firmware ${RELEASE_TAG}" \
+              --notes-file release-notes.md \
+              --target "$GITHUB_SHA"
+          fi

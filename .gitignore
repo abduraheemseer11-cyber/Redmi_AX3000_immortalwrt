@@ -1,0 +1,21 @@
+# Build tree, outputs and logs produced by scripts/build.sh
+/build/
+/release/
+/logs/
+
+# Firmware images and archives
+*.ubi
+*.bin
+*.itb
+*.zip
+
+# Local OpenWrt configuration (use .config.example as the reference copy)
+/.config
+/.config.old
+
+# Misc
+*.log
+*.orig
+*.rej
+*.swp
+.DS_Store
